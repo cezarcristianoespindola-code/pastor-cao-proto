@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Pastor & Cão — Protótipo de Sensação</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width:100%; height:100%; overflow:hidden; background:#0d1f14; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #instructions {
+    position:fixed; left:0; right:0; top:0; padding:14px 16px;
+    color:#eafff0; font-size:13px; line-height:1.5; background:linear-gradient(180deg, rgba(0,0,0,.55), rgba(0,0,0,0));
+    transition:opacity .8s ease; pointer-events:none; z-index:5;
+  }
+  #instructions b { color:#ffd76e; }
+  #instructions.fade { opacity:0; }
+  #banner {
+    position:fixed; left:50%; top:18%; transform:translate(-50%,-50%);
+    color:#fff; font-size:20px; font-weight:700; text-shadow:0 2px 6px rgba(0,0,0,.7);
+    opacity:0; pointer-events:none; transition:opacity .25s ease; z-index:6; text-align:center;
+  }
+  #banner.show { opacity:1; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="instructions">
+  Desktop: <b>WASD/setas</b> move · <b>mouse</b> inclina a câmera (olhe pro lado, crie um ponto cego atrás) · <b>scroll</b> ou botões zoom<br>
+  Mobile: <b>joystick esquerdo</b> move · <b>arraste do lado direito</b> inclina · botões <b>+/−</b> no canto pra zoom · <b>R</b> reinicia a cena
+</div>
+<div id="banner"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const instructions = document.getElementById("instructions");
+  const bannerEl = document.getElementById("banner");
+  let dpr = Math.max(1, window.devicePixelRatio || 1);
+  let cssW = window.innerWidth, cssH = window.innerHeight;
+
+  function resize() {
+    cssW = window.innerWidth;
+    cssH = window.innerHeight;
+    dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(cssW * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const dist = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+  const now = () => performance.now() / 1000;
+
+  let bannerTimer = 0;
+  function showBanner(text) {
+    bannerEl.textContent = text;
+    bannerEl.classList.add("show");
+    bannerTimer = 1.6;
+  }
+
+  let instrTimer = 5.5;
+  let instrFaded = false;
+  function fadeInstructions() {
+    if (instrFaded) return;
+    instrFaded = true;
+    instructions.classList.add("fade");
+  }
+
+  const WORLD_W = 2600, WORLD_H = 1700;
+  const FENCE_MARGIN = 40;
+
+  let zoom = 1.0;
+  const ZOOM_MIN = 0.55, ZOOM_MAX = 1.75;
+  const DETAIL_ZOOM_THRESHOLD = 0.85;
+
+  let camera = { x: WORLD_W / 2, y: WORLD_H / 2 };
+
+  const player = {
+    x: WORLD_W / 2, y: WORLD_H / 2,
+    vx: 0, vy: 0, angle: 0, speed: 260
+  };
+
+  const MAX_TILT_OFFSET = 300;
+
+  const keys = {};
+  window.addEventListener("keydown", (e) => {
+    keys[e.key.toLowerCase()] = true;
+    if (e.key.toLowerCase() === "r") resetScene();
+    fadeInstructions();
+  });
+  window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+  let mouseTilt = { x: 0, y: 0 };
+  let usingMouseTilt = false;
+  window.addEventListener("mousemove", (e) => {
+    usingMouseTilt = true;
+    const nx = (e.clientX - cssW / 2) / (cssW / 2);
+    const ny = (e.clientY - cssH / 2) / (cssH / 2);
+    mouseTilt.x = clamp(nx, -1, 1);
+    mouseTilt.y = clamp(ny, -1, 1);
+    fadeInstructions();
+  });
+  window.addEventListener("wheel", (e) => {
+    zoom = clamp(zoom - e.deltaY * 0.0012, ZOOM_MIN, ZOOM_MAX);
+    fadeInstructions();
+  }, { passive: true });
+
+  const btnSize = 46, btnGap = 10, btnMargin = 16;
+  function btnPlusRect() { return { x: cssW - btnMargin - btnSize, y: btnMargin, w: btnSize, h: btnSize }; }
+  function btnMinusRect() { return { x: cssW - btnMargin - btnSize, y: btnMargin + btnSize + btnGap, w: btnSize, h: btnSize }; }
+  function pointInRect(px, py, r) { return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+
+  let moveTouch = null;
+  let tiltTouch = null;
+  const JOY_RADIUS = 55;
+
+  function handleTouchStart(t) {
+    const x = t.clientX, y = t.clientY;
+    const plus = btnPlusRect(), minus = btnMinusRect();
+    if (pointInRect(x, y, plus)) { zoom = clamp(zoom + 0.12, ZOOM_MIN, ZOOM_MAX); return; }
+    if (pointInRect(x, y, minus)) { zoom = clamp(zoom - 0.12, ZOOM_MIN, ZOOM_MAX); return; }
+    if (x < cssW / 2 && !moveTouch) {
+      moveTouch = { id: t.identifier, ox: x, oy: y, cx: x, cy: y };
+    } else if (x >= cssW / 2 && !tiltTouch) {
+      tiltTouch = { id: t.identifier, ox: x, oy: y, cx: x, cy: y };
+    }
+  }
+  canvas.addEventListener("touchstart", (e) => {
+    fadeInstructions();
+    for (const t of e.changedTouches) handleTouchStart(t);
+  }, { passive: true });
+
+  canvas.addEventListener("touchmove", (e) => {
+    for (const t of e.changedTouches) {
+      if (moveTouch && t.identifier === moveTouch.id) { moveTouch.cx = t.clientX; moveTouch.cy = t.clientY; }
+      if (tiltTouch && t.identifier === tiltTouch.id) { tiltTouch.cx = t.clientX; tiltTouch.cy = t.clientY; }
+    }
+  }, { passive: true });
+
+  function endTouch(e) {
+    for (const t of e.changedTouches) {
+      if (moveTouch && t.identifier === moveTouch.id) moveTouch = null;
+      if (tiltTouch && t.identifier === tiltTouch.id) tiltTouch = null;
+    }
+  }
+  canvas.addEventListener("touchend", endTouch, { passive: true });
+  canvas.addEventListener("touchcancel", endTouch, { passive: true });
+
+  function joystickVector(j) {
+    if (!j) return { x: 0, y: 0 };
+    let dx = j.cx - j.ox, dy = j.cy - j.oy;
+    const d = Math.hypot(dx, dy);
+    const m = Math.min(d, JOY_RADIUS) / JOY_RADIUS;
+    if (d > 0) { dx /= d; dy /= d; }
+    return { x: dx * m, y: dy * m };
+  }
+
+  const SHEEP_COUNT = 18;
+  const sheep = [];
+  function makeSheep() {
+    return {
+      x: rand(WORLD_W * 0.3, WORLD_W * 0.7),
+      y: rand(WORLD_H * 0.3, WORLD_H * 0.7),
+      vx: 0, vy: 0,
+      state: "idle",
+      panicT: 0,
+      wobble: rand(0, Math.PI * 2)
+    };
+  }
+  function seedSheep() {
+    sheep.length = 0;
+    for (let i = 0; i < SHEEP_COUNT; i++) sheep.push(makeSheep());
+  }
+
+  const FLEE_RADIUS = 150;
+  const SHEEP_IDLE_MAXSPD = 95;
+  const SHEEP_PANIC_MAXSPD = 230;
+
+  function updateSheep(dt) {
+    let cx = 0, cy = 0;
+    for (const s of sheep) { cx += s.x; cy += s.y; }
+    cx /= sheep.length; cy /= sheep.length;
+
+    for (const s of sheep) {
+      let fx = 0, fy = 0;
+
+      if (s.state === "panic") {
+        s.panicT -= dt;
+        s.wobble += dt * 14;
+        fx += Math.cos(s.wobble * 1.7) * 40;
+        fy += Math.sin(s.wobble * 2.1) * 40;
+        if (s.panicT <= 0) s.state = "idle";
+      } else {
+        for (const o of sheep) {
+          if (o === s) continue;
+          const d = dist(s.x, s.y, o.x, o.y);
+          if (d < 34 && d > 0.001) {
+            fx += (s.x - o.x) / d * 30;
+            fy += (s.y - o.y) / d * 30;
+          }
+        }
+        fx += (cx - s.x) * 0.004;
+        fy += (cy - s.y) * 0.004;
+
+        const dPlayer = dist(s.x, s.y, player.x, player.y);
+        if (dPlayer < FLEE_RADIUS) {
+          const w = (FLEE_RADIUS - dPlayer) / FLEE_RADIUS;
+          fx += (s.x - player.x) / (dPlayer || 1) * 160 * w;
+          fy += (s.y - player.y) / (dPlayer || 1) * 160 * w;
+        }
+        s.wobble += dt * 0.6;
+        fx += Math.cos(s.wobble) * 6;
+        fy += Math.sin(s.wobble * 0.8) * 6;
+      }
+
+      s.vx = lerp(s.vx, fx, 0.12);
+      s.vy = lerp(s.vy, fy, 0.12);
+      const maxSpd = s.state === "panic" ? SHEEP_PANIC_MAXSPD : SHEEP_IDLE_MAXSPD;
+      const spd = Math.hypot(s.vx, s.vy);
+      if (spd > maxSpd) { s.vx = s.vx / spd * maxSpd; s.vy = s.vy / spd * maxSpd; }
+
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.x = clamp(s.x, FENCE_MARGIN + 15, WORLD_W - FENCE_MARGIN - 15);
+      s.y = clamp(s.y, FENCE_MARGIN + 15, WORLD_H - FENCE_MARGIN - 15);
+    }
+  }
+
+  function panicSheepAround(x, y, radius, count) {
+    const candidates = sheep
+      .map((s) => ({ s, d: dist(s.x, s.y, x, y) }))
+      .filter((o) => o.d < radius)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, count);
+    for (const o of candidates) {
+      o.s.state = "panic";
+      o.s.panicT = rand(3.2, 4.6);
+    }
+    return candidates.length;
+  }
+
+  const wolf = {
+    x: 0, y: 0, angle: 0,
+    state: "lurk",
+    timer: rand(7, 11),
+    targetX: 0, targetY: 0,
+    dirX: 0, dirY: 0,
+    anchorX: 0, anchorY: 0
+  };
+
+  function edgeAnchor() {
+    const side = Math.floor(rand(0, 4));
+    if (side === 0) return { x: rand(100, WORLD_W - 100), y: 80 };
+    if (side === 1) return { x: rand(100, WORLD_W - 100), y: WORLD_H - 80 };
+    if (side === 2) return { x: 80, y: rand(100, WORLD_H - 100) };
+    return { x: WORLD_W - 80, y: rand(100, WORLD_H - 100) };
+  }
+
+  function resetWolf() {
+    const a = edgeAnchor();
+    wolf.x = a.x; wolf.y = a.y; wolf.anchorX = a.x; wolf.anchorY = a.y;
+    wolf.state = "lurk";
+    wolf.timer = rand(7, 11);
+  }
+
+  const WOLF_SPEED_CHARGE = 360, WOLF_SPEED_RETREAT = 300;
+  const WOLF_HIT_RADIUS = 34;
+  const DOG_INTERRUPT_RADIUS = 78;
+
+  function nearestSheepClusterCentroid(fromX, fromY, n) {
+    const sorted = sheep.map((s) => ({ s, d: dist(s.x, s.y, fromX, fromY) })).sort((a, b) => a.d - b.d).slice(0, n);
+    let cx = 0, cy = 0;
+    for (const o of sorted) { cx += o.s.x; cy += o.s.y; }
+    cx /= sorted.length; cy /= sorted.length;
+    return { x: cx, y: cy };
+  }
+
+  function updateWolf(dt) {
+    const dPlayer = dist(wolf.x, wolf.y, player.x, player.y);
+
+    if (wolf.state === "lurk") {
+      wolf.x += Math.cos(now() * 0.5 + wolf.anchorX) * 6 * dt;
+      wolf.y += Math.sin(now() * 0.6 + wolf.anchorY) * 6 * dt;
+      wolf.timer -= dt;
+      if (wolf.timer <= 0) {
+        const target = nearestSheepClusterCentroid(wolf.x, wolf.y, 3);
+        wolf.targetX = target.x; wolf.targetY = target.y;
+        wolf.angle = Math.atan2(target.y - wolf.y, target.x - wolf.x);
+        wolf.state = "telegraph";
+        wolf.timer = 1.6;
+      }
+      return;
+    }
+
+    if (wolf.state === "telegraph") {
+      wolf.timer -= dt;
+      if (dPlayer < DOG_INTERRUPT_RADIUS) {
+        showBanner("Lobo afugentado!");
+        wolf.state = "retreat";
+        return;
+      }
+      if (wolf.timer <= 0) {
+        const d = Math.hypot(wolf.targetX - wolf.x, wolf.targetY - wolf.y) || 1;
+        wolf.dirX = (wolf.targetX - wolf.x) / d;
+        wolf.dirY = (wolf.targetY - wolf.y) / d;
+        wolf.state = "charge";
+        wolf.timer = 2.3;
+        wolf._hit = false;
+      }
+      return;
+    }
+
+    if (wolf.state === "charge") {
+      wolf.timer -= dt;
+      wolf.x += wolf.dirX * WOLF_SPEED_CHARGE * dt;
+      wolf.y += wolf.dirY * WOLF_SPEED_CHARGE * dt;
+      wolf.angle = Math.atan2(wolf.dirY, wolf.dirX);
+
+      if (dPlayer < DOG_INTERRUPT_RADIUS) {
+        showBanner("Lobo afugentado!");
+        wolf.state = "retreat";
+        return;
+      }
+      if (!wolf._hit) {
+        const n = panicSheepAround(wolf.x, wolf.y, WOLF_HIT_RADIUS + 40, 3);
+        if (n > 0) {
+          wolf._hit = true;
+          showBanner("Rebanho espalhado!");
+          wolf.state = "retreat";
+          return;
+        }
+      }
+      if (wolf.timer <= 0 ||
+          wolf.x < 20 || wolf.x > WORLD_W - 20 || wolf.y < 20 || wolf.y > WORLD_H - 20) {
+        wolf.state = "retreat";
+      }
+      return;
+    }
+
+    if (wolf.state === "retreat") {
+      const d = dist(wolf.x, wolf.y, wolf.anchorX, wolf.anchorY) || 1;
+      const dx = (wolf.anchorX - wolf.x) / d, dy = (wolf.anchorY - wolf.y) / d;
+      wolf.x += dx * WOLF_SPEED_RETREAT * dt;
+      wolf.y += dy * WOLF_SPEED_RETREAT * dt;
+      wolf.angle = Math.atan2(dy, dx);
+      if (d < 20) resetWolf();
+      return;
+    }
+  }
+
+  function resetScene() {
+    player.x = WORLD_W / 2; player.y = WORLD_H / 2;
+    seedSheep();
+    resetWolf();
+    zoom = 1.0;
+    showBanner("Cena reiniciada");
+  }
+
+  let lastT = now();
+  function update(dt) {
+    let mvx = 0, mvy = 0;
+    if (keys["w"] || keys["arrowup"]) mvy -= 1;
+    if (keys["s"] || keys["arrowdown"]) mvy += 1;
+    if (keys["a"] || keys["arrowleft"]) mvx -= 1;
+    if (keys["d"] || keys["arrowright"]) mvx += 1;
+    const kLen = Math.hypot(mvx, mvy);
+    if (kLen > 0) { mvx /= kLen; mvy /= kLen; }
+
+    const joyMove = joystickVector(moveTouch);
+    if (moveTouch) { mvx = joyMove.x; mvy = joyMove.y; }
+
+    player.vx = mvx * player.speed;
+    player.vy = mvy * player.speed;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+    player.x = clamp(player.x, FENCE_MARGIN, WORLD_W - FENCE_MARGIN);
+    player.y = clamp(player.y, FENCE_MARGIN, WORLD_H - FENCE_MARGIN);
+    if (mvx !== 0 || mvy !== 0) player.angle = Math.atan2(mvy, mvx);
+
+    let tvx = 0, tvy = 0;
+    if (tiltTouch) {
+      const jt = joystickVector(tiltTouch);
+      tvx = jt.x; tvy = jt.y;
+    } else if (usingMouseTilt) {
+      tvx = mouseTilt.x; tvy = mouseTilt.y;
+    }
+
+    const targetCamX = player.x + tvx * MAX_TILT_OFFSET;
+    const targetCamY = player.y + tvy * MAX_TILT_OFFSET;
+    const smooth = 1 - Math.exp(-dt * 6);
+    camera.x = lerp(camera.x, targetCamX, smooth);
+    camera.y = lerp(camera.y, targetCamY, smooth);
+
+    updateSheep(dt);
+    updateWolf(dt);
+
+    if (bannerTimer > 0) {
+      bannerTimer -= dt;
+      if (bannerTimer <= 0) bannerEl.classList.remove("show");
+    }
+    if (!instrFaded) {
+      instrTimer -= dt;
+      if (instrTimer <= 0) fadeInstructions();
+    }
+
+    window._lastTilt = { x: tvx, y: tvy };
+  }
+
+  function worldToScreen(wx, wy) {
+    return {
+      x: (wx - camera.x) * zoom + cssW / 2,
+      y: (wy - camera.y) * zoom + cssH / 2
+    };
+  }
+
+  function drawFence() {
+    ctx.strokeStyle = "#8a6a3d";
+    ctx.lineWidth = Math.max(1, 3 * zoom);
+    const p1 = worldToScreen(FENCE_MARGIN, FENCE_MARGIN);
+    const p2 = worldToScreen(WORLD_W - FENCE_MARGIN, WORLD_H - FENCE_MARGIN);
+    ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+
+    const step = 90;
+    ctx.fillStyle = "#5f4527";
+    for (let x = FENCE_MARGIN; x <= WORLD_W - FENCE_MARGIN; x += step) {
+      let p = worldToScreen(x, FENCE_MARGIN);
+      ctx.fillRect(p.x - 2, p.y - 6 * zoom, 4, 10 * zoom);
+      p = worldToScreen(x, WORLD_H - FENCE_MARGIN);
+      ctx.fillRect(p.x - 2, p.y - 4 * zoom, 4, 10 * zoom);
+    }
+    for (let y = FENCE_MARGIN; y <= WORLD_H - FENCE_MARGIN; y += step) {
+      let p = worldToScreen(FENCE_MARGIN, y);
+      ctx.fillRect(p.x - 6 * zoom, p.y - 2, 10 * zoom, 4);
+      p = worldToScreen(WORLD_W - FENCE_MARGIN, y);
+      ctx.fillRect(p.x - 4 * zoom, p.y - 2, 10 * zoom, 4);
+    }
+  }
+
+  function drawGround() {
+    ctx.fillStyle = "#2f5d3a";
+    ctx.fillRect(0, 0, cssW, cssH);
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1;
+    const grid = 100 * zoom;
+    const offX = ((cssW / 2 - camera.x * zoom) % grid + grid) % grid;
+    const offY = ((cssH / 2 - camera.y * zoom) % grid + grid) % grid;
+    for (let x = offX; x < cssW; x += grid) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cssH); ctx.stroke();
+    }
+    for (let y = offY; y < cssH; y += grid) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cssW, y); ctx.stroke();
+    }
+  }
+
+  function drawSheepEntity(s) {
+    const p = worldToScreen(s.x, s.y);
+    const r = 13 * zoom;
+    ctx.fillStyle = s.state === "panic" ? "#e2735a" : "#f3ecd9";
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, r, r * 0.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#4a3a2c";
+    ctx.beginPath();
+    ctx.ellipse(p.x + r * 0.7, p.y - r * 0.1, r * 0.35, r * 0.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (s.state === "panic" && zoom > DETAIL_ZOOM_THRESHOLD) {
+      ctx.fillStyle = "#ffd76e";
+      ctx.font = `${12 * zoom}px sans-serif`;
+      ctx.fillText("!", p.x - 3, p.y - r - 4);
+    }
+  }
+
+  function drawWolf() {
+    const p = worldToScreen(wolf.x, wolf.y);
+    let alpha = 1;
+    if (wolf.state === "lurk") alpha = 0.35;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(wolf.angle);
+    ctx.fillStyle = "#3a3a3f";
+    ctx.beginPath();
+    ctx.moveTo(16 * zoom, 0);
+    ctx.lineTo(-12 * zoom, 9 * zoom);
+    ctx.lineTo(-12 * zoom, -9 * zoom);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    if (wolf.state === "telegraph") {
+      const pulse = 0.5 + 0.5 * Math.sin(now() * 10);
+      const baseAlpha = clamp((zoom - ZOOM_MIN) / (1.0 - ZOOM_MIN), 0.15, 1);
+      ctx.save();
+      ctx.globalAlpha = baseAlpha * (0.35 + 0.5 * pulse);
+      ctx.strokeStyle = "#ff4d4d";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, (26 + pulse * 10) * zoom, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawPlayer() {
+    const p = worldToScreen(player.x, player.y);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(player.angle);
+    ctx.fillStyle = "#4fa3ff";
+    ctx.beginPath();
+    ctx.moveTo(18 * zoom, 0);
+    ctx.lineTo(-12 * zoom, 10 * zoom);
+    ctx.lineTo(-12 * zoom, -10 * zoom);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBlindSpotVignette(tvx, tvy) {
+    const mag = Math.hypot(tvx, tvy);
+    if (mag < 0.05) return;
+    const nx = tvx / mag, ny = tvy / mag;
+    const cx = cssW / 2 - nx * cssW * 0.6;
+    const cy = cssH / 2 - ny * cssH * 0.6;
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(cssW, cssH) * 0.85);
+    grad.addColorStop(0, `rgba(0,0,0,${0.55 * mag})`);
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cssW, cssH);
+  }
+
+  function drawTouchJoysticks() {
+    ctx.save();
+    ctx.lineWidth = 2;
+    if (moveTouch) {
+      ctx.strokeStyle = "rgba(255,255,255,0.5)";
+      ctx.beginPath(); ctx.arc(moveTouch.ox, moveTouch.oy, JOY_RADIUS, 0, Math.PI * 2); ctx.stroke();
+      const v = joystickVector(moveTouch);
+      ctx.fillStyle = "rgba(79,163,255,0.85)";
+      ctx.beginPath(); ctx.arc(moveTouch.ox + v.x * JOY_RADIUS, moveTouch.oy + v.y * JOY_RADIUS, 16, 0, Math.PI * 2); ctx.fill();
+    }
+    if (tiltTouch) {
+      ctx.strokeStyle = "rgba(255,255,255,0.5)";
+      ctx.beginPath(); ctx.arc(tiltTouch.ox, tiltTouch.oy, JOY_RADIUS, 0, Math.PI * 2); ctx.stroke();
+      const v = joystickVector(tiltTouch);
+      ctx.fillStyle = "rgba(255,215,110,0.85)";
+      ctx.beginPath(); ctx.arc(tiltTouch.ox + v.x * JOY_RADIUS, tiltTouch.oy + v.y * JOY_RADIUS, 16, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawHud() {
+    ctx.save();
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "13px sans-serif";
+    ctx.fillText(`zoom ${zoom.toFixed(2)}x`, 16, cssH - 16);
+
+    const plus = btnPlusRect(), minus = btnMinusRect();
+    for (const [r, label] of [[plus, "+"], [minus, "−"]]) {
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = "rgba(255,255,255,0.6)";
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.fillStyle = "#fff";
+      ctx.font = "22px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 - 1);
+    }
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    ctx.restore();
+  }
+
+  function render() {
+    drawGround();
+    drawFence();
+    for (const s of sheep) drawSheepEntity(s);
+    drawWolf();
+    drawPlayer();
+    const t = window._lastTilt || { x: 0, y: 0 };
+    drawBlindSpotVignette(t.x, t.y);
+    drawTouchJoysticks();
+    drawHud();
+  }
+
+  canvas.addEventListener("mousedown", (e) => {
+    const plus = btnPlusRect(), minus = btnMinusRect();
+    if (pointInRect(e.clientX, e.clientY, plus)) zoom = clamp(zoom + 0.12, ZOOM_MIN, ZOOM_MAX);
+    if (pointInRect(e.clientX, e.clientY, minus)) zoom = clamp(zoom - 0.12, ZOOM_MIN, ZOOM_MAX);
+  });
+
+  function frame() {
+    const t = now();
+    const dt = Math.min(t - lastT, 0.05);
+    lastT = t;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  seedSheep();
+  resetWolf();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
