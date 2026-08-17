@@ -220,7 +220,12 @@
     for (let i = 0; i < SHEEP_COUNT; i++) sheep.push(makeSheep());
   }
 
-  const FLEE_RADIUS = 150;
+  const FLEE_RADIUS = 190;
+  const FLEE_INNER_RADIUS = 55;
+  const FLEE_WEDGE_HALF_ANGLE = Math.PI / 3; // 60° each side = 120° cone in front of the dog
+  const ALIGN_RADIUS = 70;
+  const ALIGN_WEIGHT = 0.22;
+  const COHESION_WEIGHT = 0.012;
   const SHEEP_IDLE_MAXSPD = 95;
   const SHEEP_PANIC_MAXSPD = 230;
 
@@ -247,16 +252,50 @@
             fy += (s.y - o.y) / d * 30;
           }
         }
-        fx += (cx - s.x) * 0.004;
-        fy += (cy - s.y) * 0.004;
+        fx += (cx - s.x) * COHESION_WEIGHT;
+        fy += (cy - s.y) * COHESION_WEIGHT;
+
+        // alignment: match velocity of nearby flockmates so a pushed cluster
+        // moves together instead of each sheep bolting on its own vector
+        let alignVX = 0, alignVY = 0, alignN = 0;
+        for (const o of sheep) {
+          if (o === s) continue;
+          if (dist(s.x, s.y, o.x, o.y) < ALIGN_RADIUS) { alignVX += o.vx; alignVY += o.vy; alignN++; }
+        }
+        if (alignN > 0) {
+          alignVX /= alignN; alignVY /= alignN;
+          fx += (alignVX - s.vx) * ALIGN_WEIGHT;
+          fy += (alignVY - s.vy) * ALIGN_WEIGHT;
+        }
 
         const inPenNow = isInPen(s);
         const dPlayer = dist(s.x, s.y, player.x, player.y);
-        if (dPlayer < FLEE_RADIUS) {
-          const w = (FLEE_RADIUS - dPlayer) / FLEE_RADIUS;
-          const fleeMul = inPenNow ? 0.25 : 1;
-          fx += (s.x - player.x) / (dPlayer || 1) * 160 * w * fleeMul;
-          fy += (s.y - player.y) / (dPlayer || 1) * 160 * w * fleeMul;
+        const awayX = (s.x - player.x) / (dPlayer || 1);
+        const awayY = (s.y - player.y) / (dPlayer || 1);
+
+        if (dPlayer < FLEE_INNER_RADIUS) {
+          // always-on personal-space bubble, 360° — keeps sheep from clipping the dog
+          fx += awayX * 200;
+          fy += awayY * 200;
+        } else if (dPlayer < FLEE_RADIUS) {
+          // directional herding wedge: only sheep in front of the dog's facing
+          // get pushed, and the push is shared toward a common axis instead of
+          // radiating individually away from the dog's exact point
+          const toSheepAngle = Math.atan2(s.y - player.y, s.x - player.x);
+          let da = toSheepAngle - player.angle;
+          da = Math.atan2(Math.sin(da), Math.cos(da));
+          if (Math.abs(da) <= FLEE_WEDGE_HALF_ANGLE) {
+            const w = (FLEE_RADIUS - dPlayer) / (FLEE_RADIUS - FLEE_INNER_RADIUS);
+            const fleeMul = inPenNow ? 0.25 : 1;
+            const facingX = Math.cos(player.angle), facingY = Math.sin(player.angle);
+            const blend = 0.55;
+            let pushX = awayX * (1 - blend) + facingX * blend;
+            let pushY = awayY * (1 - blend) + facingY * blend;
+            const pLen = Math.hypot(pushX, pushY) || 1;
+            pushX /= pLen; pushY /= pLen;
+            fx += pushX * 175 * w * fleeMul;
+            fy += pushY * 175 * w * fleeMul;
+          }
         }
         s.wobble += dt * 0.6;
         fx += Math.cos(s.wobble) * 6;
@@ -515,6 +554,22 @@
     ctx.restore();
   }
 
+  function drawHerdWedge() {
+    const p = worldToScreen(player.x, player.y);
+    ctx.save();
+    ctx.fillStyle = "rgba(79,163,255,0.10)";
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.arc(p.x, p.y, FLEE_RADIUS * zoom, player.angle - FLEE_WEDGE_HALF_ANGLE, player.angle + FLEE_WEDGE_HALF_ANGLE);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "rgba(79,163,255,0.16)";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, FLEE_INNER_RADIUS * zoom, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   function drawFence() {
     ctx.strokeStyle = "#8a6a3d";
     ctx.lineWidth = Math.max(1, 3 * zoom);
@@ -722,6 +777,7 @@
     drawGround();
     drawPen();
     drawFence();
+    drawHerdWedge();
     for (const s of sheep) drawSheepEntity(s);
     drawWolf();
     drawPlayer();
