@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<title>Pastor & Cão — Protótipo de Sensação</title>
+<title>Pastor & Cão — Protótipo de Sensação v2</title>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color: transparent; }
   html, body { width:100%; height:100%; overflow:hidden; background:#0d1f14; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
@@ -26,8 +26,9 @@
 <body>
 <canvas id="game"></canvas>
 <div id="instructions">
-  Desktop: <b>WASD/setas</b> move · <b>mouse</b> inclina a câmera (olhe pro lado, crie um ponto cego atrás) · <b>scroll</b> ou botões zoom<br>
-  Mobile: <b>joystick esquerdo</b> move · <b>arraste do lado direito</b> inclina · botões <b>+/−</b> no canto pra zoom · <b>R</b> reinicia a cena
+  Meta: leve as ovelhas pro <b>curral dourado</b> antes do tempo acabar. Cuidado com o lobo.<br>
+  Desktop: <b>WASD/setas</b> move · <b>mouse</b> inclina a câmera · <b>scroll</b> ou botões zoom<br>
+  Mobile: <b>joystick esquerdo</b> move · <b>arraste à direita</b> inclina · <b>+/−</b> zoom · <b>R</b> reinicia
 </div>
 <div id="banner"></div>
 
@@ -35,6 +36,7 @@
 (function () {
   "use strict";
 
+  // ---------- setup ----------
   const canvas = document.getElementById("game");
   const ctx = canvas.getContext("2d");
   const instructions = document.getElementById("instructions");
@@ -53,6 +55,7 @@
   window.addEventListener("resize", resize);
   resize();
 
+  // ---------- helpers ----------
   const rand = (a, b) => a + Math.random() * (b - a);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -63,10 +66,10 @@
   function showBanner(text) {
     bannerEl.textContent = text;
     bannerEl.classList.add("show");
-    bannerTimer = 1.6;
+    bannerTimer = 1.8;
   }
 
-  let instrTimer = 5.5;
+  let instrTimer = 6.5;
   let instrFaded = false;
   function fadeInstructions() {
     if (instrFaded) return;
@@ -74,6 +77,7 @@
     instructions.classList.add("fade");
   }
 
+  // ---------- world ----------
   const WORLD_W = 2600, WORLD_H = 1700;
   const FENCE_MARGIN = 40;
 
@@ -90,6 +94,32 @@
 
   const MAX_TILT_OFFSET = 300;
 
+  // ---------- pen / mission ----------
+  const PEN = { x: WORLD_W - 460, y: WORLD_H - 380, w: 360, h: 300 };
+  function isInPen(s) {
+    return s.x >= PEN.x && s.x <= PEN.x + PEN.w && s.y >= PEN.y && s.y <= PEN.y + PEN.h;
+  }
+  function countInPen() {
+    let n = 0;
+    for (const s of sheep) if (isInPen(s)) n++;
+    return n;
+  }
+
+  const MISSION_TIERS = [
+    { target: 10, time: 80, wolfMin: 8, wolfMax: 12 },
+    { target: 13, time: 65, wolfMin: 6, wolfMax: 9 },
+    { target: 16, time: 55, wolfMin: 4, wolfMax: 7 }
+  ];
+  let tierIndex = 0;
+  let missionState = "active"; // active | success | failed | complete
+  let missionTimer = MISSION_TIERS[0].time;
+  let successTimer = 0;
+
+  function endButtonRect() {
+    return { x: cssW / 2 - 100, y: cssH * 0.62, w: 200, h: 54 };
+  }
+
+  // ---------- input ----------
   const keys = {};
   window.addEventListener("keydown", (e) => {
     keys[e.key.toLowerCase()] = true;
@@ -124,6 +154,15 @@
 
   function handleTouchStart(t) {
     const x = t.clientX, y = t.clientY;
+
+    if (missionState === "failed" || missionState === "complete") {
+      const btn = endButtonRect();
+      if (pointInRect(x, y, btn)) {
+        if (missionState === "failed") startTier(tierIndex); else startTier(0);
+        return;
+      }
+    }
+
     const plus = btnPlusRect(), minus = btnMinusRect();
     if (pointInRect(x, y, plus)) { zoom = clamp(zoom + 0.12, ZOOM_MIN, ZOOM_MAX); return; }
     if (pointInRect(x, y, minus)) { zoom = clamp(zoom - 0.12, ZOOM_MIN, ZOOM_MAX); return; }
@@ -163,12 +202,13 @@
     return { x: dx * m, y: dy * m };
   }
 
+  // ---------- sheep ----------
   const SHEEP_COUNT = 18;
   const sheep = [];
   function makeSheep() {
     return {
-      x: rand(WORLD_W * 0.3, WORLD_W * 0.7),
-      y: rand(WORLD_H * 0.3, WORLD_H * 0.7),
+      x: rand(WORLD_W * 0.25, WORLD_W * 0.6),
+      y: rand(WORLD_H * 0.25, WORLD_H * 0.6),
       vx: 0, vy: 0,
       state: "idle",
       panicT: 0,
@@ -210,15 +250,19 @@
         fx += (cx - s.x) * 0.004;
         fy += (cy - s.y) * 0.004;
 
+        const inPenNow = isInPen(s);
         const dPlayer = dist(s.x, s.y, player.x, player.y);
         if (dPlayer < FLEE_RADIUS) {
           const w = (FLEE_RADIUS - dPlayer) / FLEE_RADIUS;
-          fx += (s.x - player.x) / (dPlayer || 1) * 160 * w;
-          fy += (s.y - player.y) / (dPlayer || 1) * 160 * w;
+          const fleeMul = inPenNow ? 0.25 : 1;
+          fx += (s.x - player.x) / (dPlayer || 1) * 160 * w * fleeMul;
+          fy += (s.y - player.y) / (dPlayer || 1) * 160 * w * fleeMul;
         }
         s.wobble += dt * 0.6;
         fx += Math.cos(s.wobble) * 6;
         fy += Math.sin(s.wobble * 0.8) * 6;
+
+        if (inPenNow) { fx *= 0.4; fy *= 0.4; }
       }
 
       s.vx = lerp(s.vx, fx, 0.12);
@@ -247,6 +291,7 @@
     return candidates.length;
   }
 
+  // ---------- wolf ----------
   const wolf = {
     x: 0, y: 0, angle: 0,
     state: "lurk",
@@ -264,11 +309,11 @@
     return { x: WORLD_W - 80, y: rand(100, WORLD_H - 100) };
   }
 
-  function resetWolf() {
+  function resetWolf(minT, maxT) {
     const a = edgeAnchor();
     wolf.x = a.x; wolf.y = a.y; wolf.anchorX = a.x; wolf.anchorY = a.y;
     wolf.state = "lurk";
-    wolf.timer = rand(7, 11);
+    wolf.timer = rand(minT === undefined ? 7 : minT, maxT === undefined ? 11 : maxT);
   }
 
   const WOLF_SPEED_CHARGE = 360, WOLF_SPEED_RETREAT = 300;
@@ -351,19 +396,29 @@
       wolf.x += dx * WOLF_SPEED_RETREAT * dt;
       wolf.y += dy * WOLF_SPEED_RETREAT * dt;
       wolf.angle = Math.atan2(dy, dx);
-      if (d < 20) resetWolf();
+      if (d < 20) resetWolf(MISSION_TIERS[tierIndex].wolfMin, MISSION_TIERS[tierIndex].wolfMax);
       return;
     }
   }
 
-  function resetScene() {
-    player.x = WORLD_W / 2; player.y = WORLD_H / 2;
+  // ---------- mission flow ----------
+  function startTier(i) {
+    tierIndex = i;
+    const tier = MISSION_TIERS[i];
+    missionState = "active";
+    missionTimer = tier.time;
     seedSheep();
-    resetWolf();
+    resetWolf(tier.wolfMin, tier.wolfMax);
+    player.x = WORLD_W / 2; player.y = WORLD_H / 2;
     zoom = 1.0;
-    showBanner("Cena reiniciada");
+    showBanner(`Fase ${i + 1} — leve ${tier.target} ovelhas pro curral`);
   }
 
+  function resetScene() {
+    startTier(0);
+  }
+
+  // ---------- update ----------
   let lastT = now();
   function update(dt) {
     let mvx = 0, mvy = 0;
@@ -402,6 +457,27 @@
     updateSheep(dt);
     updateWolf(dt);
 
+    if (missionState === "active") {
+      missionTimer -= dt;
+      const inPenCount = countInPen();
+      const tier = MISSION_TIERS[tierIndex];
+      if (inPenCount >= tier.target) {
+        missionState = "success";
+        successTimer = 2.4;
+        const elapsed = Math.max(0, Math.round(tier.time - missionTimer));
+        showBanner(`Fase ${tierIndex + 1} concluída em ${elapsed}s!`);
+      } else if (missionTimer <= 0) {
+        missionTimer = 0;
+        missionState = "failed";
+      }
+    } else if (missionState === "success") {
+      successTimer -= dt;
+      if (successTimer <= 0) {
+        if (tierIndex + 1 < MISSION_TIERS.length) startTier(tierIndex + 1);
+        else missionState = "complete";
+      }
+    }
+
     if (bannerTimer > 0) {
       bannerTimer -= dt;
       if (bannerTimer <= 0) bannerEl.classList.remove("show");
@@ -414,11 +490,29 @@
     window._lastTilt = { x: tvx, y: tvy };
   }
 
+  // ---------- render ----------
   function worldToScreen(wx, wy) {
     return {
       x: (wx - camera.x) * zoom + cssW / 2,
       y: (wy - camera.y) * zoom + cssH / 2
     };
+  }
+
+  function drawPen() {
+    ctx.save();
+    const p1 = worldToScreen(PEN.x, PEN.y);
+    const p2 = worldToScreen(PEN.x + PEN.w, PEN.y + PEN.h);
+    ctx.fillStyle = "rgba(255,215,110,0.14)";
+    ctx.fillRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+    ctx.strokeStyle = "#c9973f";
+    ctx.lineWidth = Math.max(1, 3 * zoom);
+    ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+    ctx.fillStyle = "rgba(255,215,110,0.9)";
+    ctx.font = `bold ${13 * zoom}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.fillText("CURRAL", (p1.x + p2.x) / 2, p1.y - 8 * zoom);
+    ctx.textAlign = "left";
+    ctx.restore();
   }
 
   function drawFence() {
@@ -579,8 +673,54 @@
     ctx.restore();
   }
 
+  function drawMissionHud() {
+    const tier = MISSION_TIERS[tierIndex];
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "bold 15px sans-serif";
+    ctx.fillText(`Fase ${tierIndex + 1}/${MISSION_TIERS.length}`, cssW / 2, 90);
+    ctx.font = "14px sans-serif";
+    ctx.fillText(`Curral: ${countInPen()}/${tier.target}`, cssW / 2, 110);
+    const t = Math.max(0, missionTimer);
+    const mm = Math.floor(t / 60), ss = Math.floor(t % 60).toString().padStart(2, "0");
+    ctx.fillStyle = t < 10 ? "#ff8080" : "rgba(255,255,255,0.92)";
+    ctx.fillText(`${mm}:${ss}`, cssW / 2, 130);
+    ctx.textAlign = "left";
+    ctx.restore();
+  }
+
+  function drawEndOverlay() {
+    if (missionState !== "failed" && missionState !== "complete") return;
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(0, 0, cssW, cssH);
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.font = "bold 26px sans-serif";
+    const title = missionState === "failed" ? "Tempo esgotado" : "Você é um mestre pastor!";
+    ctx.fillText(title, cssW / 2, cssH * 0.42);
+    ctx.font = "15px sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    const sub = missionState === "failed"
+      ? `Curral ficou em ${countInPen()}/${MISSION_TIERS[tierIndex].target}`
+      : "Todas as fases concluídas";
+    ctx.fillText(sub, cssW / 2, cssH * 0.42 + 30);
+
+    const btn = endButtonRect();
+    ctx.fillStyle = "rgba(255,215,110,0.9)";
+    ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+    ctx.fillStyle = "#1a1a1a";
+    ctx.font = "bold 16px sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.fillText(missionState === "failed" ? "Tentar de novo" : "Jogar de novo", btn.x + btn.w / 2, btn.y + btn.h / 2);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    ctx.restore();
+  }
+
   function render() {
     drawGround();
+    drawPen();
     drawFence();
     for (const s of sheep) drawSheepEntity(s);
     drawWolf();
@@ -589,14 +729,24 @@
     drawBlindSpotVignette(t.x, t.y);
     drawTouchJoysticks();
     drawHud();
+    drawMissionHud();
+    drawEndOverlay();
   }
 
   canvas.addEventListener("mousedown", (e) => {
+    if (missionState === "failed" || missionState === "complete") {
+      const btn = endButtonRect();
+      if (pointInRect(e.clientX, e.clientY, btn)) {
+        if (missionState === "failed") startTier(tierIndex); else startTier(0);
+        return;
+      }
+    }
     const plus = btnPlusRect(), minus = btnMinusRect();
     if (pointInRect(e.clientX, e.clientY, plus)) zoom = clamp(zoom + 0.12, ZOOM_MIN, ZOOM_MAX);
     if (pointInRect(e.clientX, e.clientY, minus)) zoom = clamp(zoom - 0.12, ZOOM_MIN, ZOOM_MAX);
   });
 
+  // ---------- main loop ----------
   function frame() {
     const t = now();
     const dt = Math.min(t - lastT, 0.05);
@@ -606,8 +756,7 @@
     requestAnimationFrame(frame);
   }
 
-  seedSheep();
-  resetWolf();
+  startTier(0);
   requestAnimationFrame(frame);
 })();
 </script>
