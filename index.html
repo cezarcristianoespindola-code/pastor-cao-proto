@@ -27,6 +27,7 @@
 <canvas id="game"></canvas>
 <div id="instructions">
   Meta: leve as ovelhas pro <b>curral dourado</b> antes do tempo acabar. Cuidado com o lobo.<br>
+  De vez em quando o <b>pastor</b> manda um comando extra — cumpra pra ganhar tempo bônus.<br>
   Desktop: <b>WASD/setas</b> move · <b>mouse</b> inclina a câmera · <b>scroll</b> ou botões zoom<br>
   Mobile: <b>joystick esquerdo</b> move · <b>arraste à direita</b> inclina · <b>+/−</b> zoom · <b>R</b> reinicia
 </div>
@@ -117,6 +118,67 @@
 
   function endButtonRect() {
     return { x: cssW / 2 - 100, y: cssH * 0.62, w: 200, h: 54 };
+  }
+
+  // ---------- pastor AI commands (timed side-objectives) ----------
+  // Bite-size tasks issued mid-tier to test precision ("agrupe N") and
+  // speed/acuidade ("entregue N a mais"), separate from the main pen goal.
+  // Success grants bonus time on the mission clock; failure just expires —
+  // low-stakes on purpose, since the point is to rehearse obedience/timing,
+  // not to punish a missed side-objective.
+  const PASTOR_COMMAND_MIN_GAP = 6, PASTOR_COMMAND_MAX_GAP = 10;
+  const PASTOR_BONUS_TIME = 8;
+  let pastorCmd = null; // { type, need, baseCount, duration, timeLeft, result, resultTimer }
+  let pastorNextCommandIn = rand(9, 15);
+
+  function issuePastorCommand() {
+    const type = Math.random() < 0.5 ? "cluster" : "deliver";
+    if (type === "cluster") {
+      const need = Math.floor(rand(3, 6));
+      pastorCmd = { type, need, duration: 14, timeLeft: 14, result: null, resultTimer: 0 };
+    } else {
+      const need = Math.floor(rand(2, 5));
+      pastorCmd = { type, need, baseCount: countInPen(), duration: 18, timeLeft: 18, result: null, resultTimer: 0 };
+    }
+  }
+
+  function pastorCommandText(cmd) {
+    if (cmd.type === "cluster") return `Pastor: agrupe ${cmd.need} ovelhas num só bloco!`;
+    return `Pastor: leve mais ${cmd.need} ovelhas ao curral!`;
+  }
+
+  function updatePastorCommands(dt) {
+    if (missionState !== "active") { pastorCmd = null; return; }
+
+    if (!pastorCmd) {
+      pastorNextCommandIn -= dt;
+      if (pastorNextCommandIn <= 0) issuePastorCommand();
+      return;
+    }
+
+    if (pastorCmd.result) {
+      pastorCmd.resultTimer -= dt;
+      if (pastorCmd.resultTimer <= 0) {
+        pastorCmd = null;
+        pastorNextCommandIn = rand(PASTOR_COMMAND_MIN_GAP, PASTOR_COMMAND_MAX_GAP);
+      }
+      return;
+    }
+
+    pastorCmd.timeLeft -= dt;
+    const done = pastorCmd.type === "cluster"
+      ? sheep.some((s) => s.clusterSize >= pastorCmd.need)
+      : (countInPen() - pastorCmd.baseCount) >= pastorCmd.need;
+
+    if (done) {
+      pastorCmd.result = "success";
+      pastorCmd.resultTimer = 2.2;
+      missionTimer += PASTOR_BONUS_TIME;
+      showBanner(`Comando cumprido! +${PASTOR_BONUS_TIME}s`);
+    } else if (pastorCmd.timeLeft <= 0) {
+      pastorCmd.result = "failed";
+      pastorCmd.resultTimer = 2.2;
+    }
   }
 
   // ---------- input ----------
@@ -223,11 +285,36 @@
   const FLEE_RADIUS = 190;
   const FLEE_INNER_RADIUS = 55;
   const FLEE_WEDGE_HALF_ANGLE = Math.PI / 3; // 60° each side = 120° cone in front of the dog
-  const ALIGN_RADIUS = 70;
+  const SEPARATION_RADIUS = 26;
+  const SEPARATION_WEIGHT = 22;
+  const NEIGHBOR_RADIUS = 95;
+  const COHESION_WEIGHT = 0.07;          // local: pulls toward nearby flockmates' centroid
+  const GLOBAL_COHESION_WEIGHT = 0.0015; // safety net for stragglers with zero neighbors
   const ALIGN_WEIGHT = 0.22;
-  const COHESION_WEIGHT = 0.012;
+  const CLUSTER_RADIUS = 46;
   const SHEEP_IDLE_MAXSPD = 95;
   const SHEEP_PANIC_MAXSPD = 230;
+
+  function computeClusters() {
+    const n = sheep.length;
+    const visited = new Array(n).fill(false);
+    for (let i = 0; i < n; i++) sheep[i].clusterSize = 1;
+    for (let i = 0; i < n; i++) {
+      if (visited[i] || sheep[i].state === "panic") continue;
+      const stack = [i]; visited[i] = true;
+      const group = [i];
+      while (stack.length) {
+        const cur = stack.pop();
+        for (let j = 0; j < n; j++) {
+          if (visited[j] || sheep[j].state === "panic") continue;
+          if (dist(sheep[cur].x, sheep[cur].y, sheep[j].x, sheep[j].y) < CLUSTER_RADIUS) {
+            visited[j] = true; stack.push(j); group.push(j);
+          }
+        }
+      }
+      for (const idx of group) sheep[idx].clusterSize = group.length;
+    }
+  }
 
   function updateSheep(dt) {
     let cx = 0, cy = 0;
@@ -244,28 +331,39 @@
         fy += Math.sin(s.wobble * 2.1) * 40;
         if (s.panicT <= 0) s.state = "idle";
       } else {
+        // unified neighbor pass: separation keeps personal space, local
+        // cohesion pulls toward the centroid of NEARBY flockmates only — a
+        // bunch you already gathered should not keep getting dragged back
+        // toward sheep still scattered elsewhere on the map — and alignment
+        // matches nearby velocities so a pushed cluster moves as one body
+        let sepX = 0, sepY = 0;
+        let cohX = 0, cohY = 0, cohN = 0;
+        let aliVX = 0, aliVY = 0, aliN = 0;
         for (const o of sheep) {
           if (o === s) continue;
           const d = dist(s.x, s.y, o.x, o.y);
-          if (d < 34 && d > 0.001) {
-            fx += (s.x - o.x) / d * 30;
-            fy += (s.y - o.y) / d * 30;
+          if (d < SEPARATION_RADIUS && d > 0.001) {
+            sepX += (s.x - o.x) / d * SEPARATION_WEIGHT;
+            sepY += (s.y - o.y) / d * SEPARATION_WEIGHT;
+          }
+          if (d < NEIGHBOR_RADIUS) {
+            cohX += o.x; cohY += o.y; cohN++;
+            aliVX += o.vx; aliVY += o.vy; aliN++;
           }
         }
-        fx += (cx - s.x) * COHESION_WEIGHT;
-        fy += (cy - s.y) * COHESION_WEIGHT;
-
-        // alignment: match velocity of nearby flockmates so a pushed cluster
-        // moves together instead of each sheep bolting on its own vector
-        let alignVX = 0, alignVY = 0, alignN = 0;
-        for (const o of sheep) {
-          if (o === s) continue;
-          if (dist(s.x, s.y, o.x, o.y) < ALIGN_RADIUS) { alignVX += o.vx; alignVY += o.vy; alignN++; }
+        fx += sepX; fy += sepY;
+        if (cohN > 0) {
+          cohX /= cohN; cohY /= cohN;
+          fx += (cohX - s.x) * COHESION_WEIGHT;
+          fy += (cohY - s.y) * COHESION_WEIGHT;
+        } else {
+          fx += (cx - s.x) * GLOBAL_COHESION_WEIGHT;
+          fy += (cy - s.y) * GLOBAL_COHESION_WEIGHT;
         }
-        if (alignN > 0) {
-          alignVX /= alignN; alignVY /= alignN;
-          fx += (alignVX - s.vx) * ALIGN_WEIGHT;
-          fy += (alignVY - s.vy) * ALIGN_WEIGHT;
+        if (aliN > 0) {
+          aliVX /= aliN; aliVY /= aliN;
+          fx += (aliVX - s.vx) * ALIGN_WEIGHT;
+          fy += (aliVY - s.vy) * ALIGN_WEIGHT;
         }
 
         const inPenNow = isInPen(s);
@@ -450,6 +548,8 @@
     resetWolf(tier.wolfMin, tier.wolfMax);
     player.x = WORLD_W / 2; player.y = WORLD_H / 2;
     zoom = 1.0;
+    pastorCmd = null;
+    pastorNextCommandIn = rand(9, 15);
     showBanner(`Fase ${i + 1} — leve ${tier.target} ovelhas pro curral`);
   }
 
@@ -494,7 +594,9 @@
     camera.y = lerp(camera.y, targetCamY, smooth);
 
     updateSheep(dt);
+    computeClusters();
     updateWolf(dt);
+    updatePastorCommands(dt);
 
     if (missionState === "active") {
       missionTimer -= dt;
@@ -612,7 +714,12 @@
   function drawSheepEntity(s) {
     const p = worldToScreen(s.x, s.y);
     const r = 13 * zoom;
-    ctx.fillStyle = s.state === "panic" ? "#e2735a" : "#f3ecd9";
+    let bodyColor = "#f3ecd9";
+    if (s.state !== "panic") {
+      if (s.clusterSize >= 3) bodyColor = "#6fe3b4";
+      else if (s.clusterSize === 2) bodyColor = "#bfe7ff";
+    }
+    ctx.fillStyle = s.state === "panic" ? "#e2735a" : bodyColor;
     ctx.beginPath();
     ctx.ellipse(p.x, p.y, r, r * 0.8, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -745,6 +852,32 @@
     ctx.restore();
   }
 
+  function drawPastorCommandHud() {
+    if (!pastorCmd) return;
+    ctx.save();
+    ctx.textAlign = "center";
+    const y = 158;
+    let color = "rgba(255,215,110,0.95)";
+    let text = pastorCommandText(pastorCmd);
+    if (pastorCmd.result === "success") { color = "#7CFFB2"; text = "Comando cumprido!"; }
+    else if (pastorCmd.result === "failed") { color = "#ff8080"; text = "Comando falhou"; }
+    ctx.fillStyle = color;
+    ctx.font = "bold 14px sans-serif";
+    ctx.fillText(text, cssW / 2, y);
+
+    if (!pastorCmd.result) {
+      const barW = 180, barH = 6;
+      const bx = cssW / 2 - barW / 2, by = y + 8;
+      const pct = clamp(pastorCmd.timeLeft / pastorCmd.duration, 0, 1);
+      ctx.fillStyle = "rgba(255,255,255,0.2)";
+      ctx.fillRect(bx, by, barW, barH);
+      ctx.fillStyle = "rgba(255,215,110,0.9)";
+      ctx.fillRect(bx, by, barW * pct, barH);
+    }
+    ctx.textAlign = "left";
+    ctx.restore();
+  }
+
   function drawEndOverlay() {
     if (missionState !== "failed" && missionState !== "complete") return;
     ctx.save();
@@ -786,6 +919,7 @@
     drawTouchJoysticks();
     drawHud();
     drawMissionHud();
+    drawPastorCommandHud();
     drawEndOverlay();
   }
 
